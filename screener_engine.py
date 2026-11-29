@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-screener_engine_opt.py
-----------------------
+screener_engine.py
+------------------
 取長補短優化版：
 - 保留威科夫階段判讀、F-Score / Z-Score、跨期分數變化 (Δ) 與短/中線雙軌 Top 10 輸出
 - 吸納橫截面分位數縮尾 + Z-Score 與熱點甜蜜點/過熱懲罰，避免多重乘數連乘造成分數極端化
@@ -246,9 +246,9 @@ class QuantScreenerEngine:
     def get_currency_symbol(self, currency_code):
         mapping = {
             "USD": "$", "EUR": "€", "GBP": "£", "HKD": "HK$", "CNY": "¥",
-            "JPY": "¥", "CHF": "CHF ", "SEK": "kr "
+            "JPY": "¥", "CHF": "CHF ", "SEK": "kr ", "KRW": "₩"
         }
-        return mapping.get(currency_code, currency_code + " ")
+        return mapping.get(currency_code, (currency_code or "USD") + " ")
 
     def _calculate_real_fundamental_scores(self, ticker_obj, price):
         try:
@@ -402,7 +402,6 @@ class QuantScreenerEngine:
             mdd = float(drawdown.min()) if not drawdown.empty else 0.0
             mdd_str = f"{round(mdd * 100, 2)}%"
 
-            # 優化：優先以基準指數報酬計算真實 Beta，缺失時才退回波動率近似
             beta = 1.0
             if bench_rets is not None and not bench_rets.empty:
                 aligned = pd.concat([daily_rets.rename("s"), bench_rets.rename("b")], axis=1).dropna()
@@ -569,7 +568,6 @@ class QuantScreenerEngine:
         annualized_sharpe = float((daily_rets.mean() * 252 - risk_free_rate) / (ret_std * np.sqrt(252))) if not daily_rets.empty else 1.0
         sharpe = round(max(-2.0, min(5.0, annualized_sharpe)), 2)
 
-        # 優化：保留 12-1 動能邏輯並同步計算 1M/3M 報酬與熱點狀態
         if len(closes) >= 230:
             mom_12_1 = float(closes.iloc[-21] / closes.iloc[-230] - 1.0)
         elif len(closes) >= 65:
@@ -599,7 +597,6 @@ class QuantScreenerEngine:
         status_str = "不合格 (流動性不足)" if reasons else "通過 (可交易)"
         eval_result, investment_rec = "不合格", "暫時迴避 (Avoid)"
         if not reasons:
-            # 初步分類，最終綜合評分在橫截面標準化後更新
             eval_result, investment_rec = "中立 (震盪築底)", "區間操作 (Range Trade)"
 
         return {
@@ -649,18 +646,17 @@ class QuantScreenerEngine:
         if df_result.empty:
             return pd.DataFrame(), pd.DataFrame()
 
-        # 優化：採用橫截面 Z-Score 融合因子，避免多重乘數連乘造成極端分數
-        valid_mask = df_result["raw_price"] > 0
-        if valid_mask.sum() >= 2:
+        valid_mask = pd.to_numeric(df_result.get("raw_price", -1.0), errors="coerce").fillna(-1.0) > 0
+        required_z_cols = ["_raw_mom", "Sharpe Ratio", "Sortino Ratio", "_f_raw", "_z_raw", "_hotspot_adj"]
+        if valid_mask.sum() >= 2 and all(col in df_result.columns for col in required_z_cols):
             z_mom = self._cross_sectional_zscore(df_result.loc[valid_mask, "_raw_mom"])
-            z_sharpe = self._cross_sectional_zscore(df_result.loc[valid_mask, "Sharpe"])
+            z_sharpe = self._cross_sectional_zscore(df_result.loc[valid_mask, "Sharpe Ratio"])
             z_sortino = self._cross_sectional_zscore(df_result.loc[valid_mask, "Sortino Ratio"])
             z_f = self._cross_sectional_zscore(df_result.loc[valid_mask, "_f_raw"])
             z_az = self._cross_sectional_zscore(df_result.loc[valid_mask, "_z_raw"])
             h_adj = pd.to_numeric(df_result.loc[valid_mask, "_hotspot_adj"], errors="coerce").fillna(0.0)
 
             comp_z = 0.30 * z_mom + 0.25 * z_sharpe + 0.15 * z_sortino + 0.18 * z_f + 0.12 * z_az + h_adj
-            # 宏觀乘數以溫和偏移呈現，避免硬性放大超出 [0, 100]
             scores_valid = (50.0 + comp_z * 14.0 * np.clip(macro_multiplier, 0.85, 1.25)).clip(0.0, 100.0).round(1)
             df_result.loc[valid_mask, "綜合評分"] = scores_valid
 
@@ -694,17 +690,17 @@ class QuantScreenerEngine:
         self._save_screening_history(records)
         df_result = pd.DataFrame(records)
 
-        passed_df = df_result[df_result["狀態"].str.contains("通過")].sort_values(by="綜合評分", ascending=False).reset_index(drop=True)
-        failed_df = df_result[~df_result["狀態"].str.contains("通過")].sort_values(by="綜合評分", ascending=False).reset_index(drop=True)
+        passed_mask = df_result["狀態"].astype(str).str.contains("通過", na=False) if "狀態" in df_result.columns else pd.Series(False, index=df_result.index)
+        passed_df = df_result[passed_mask].sort_values(by="綜合評分", ascending=False).reset_index(drop=True)
+        failed_df = df_result[~passed_mask].sort_values(by="綜合評分", ascending=False).reset_index(drop=True)
 
-        # 優化：風險調整（Sortino/Beta）集中在配置權重端，不在打分端重複連乘
         top_n = min(15, len(passed_df))
         passed_records = passed_df.to_dict(orient="records")
         raw_weights = []
         for i in range(top_n):
             item = passed_records[i]
             rank_boost = (top_n - i) ** 1.35
-            score_boost = (max(10.0, item["綜合評分"]) / 50.0) ** 1.6
+            score_boost = (max(10.0, float(item.get("綜合評分", 50.0))) / 50.0) ** 1.6
             sortino_weight = max(0.5, min(1.8, float(item.get("Sortino Ratio", 1.0))))
             beta_val = float(item.get("貝塔係數 (Beta)", 1.0))
             beta_penalty = max(0.6, min(1.2, 1.35 - 0.25 * beta_val))
@@ -714,16 +710,16 @@ class QuantScreenerEngine:
         normalized_weights = [w / sum_w for w in raw_weights]
 
         final_passed = []
+        net_capital = float(capital) * (1.0 - 0.0005)
         for i, item in enumerate(passed_records):
             alloc_pct = normalized_weights[i] if i < top_n else 0.0
-            net_capital = capital * (1.0 - 0.0005)
             item["建議倉位比例"] = f"{round(alloc_pct * 100, 1)}%"
             item["建議配置金額 (€)"] = round(net_capital * alloc_pct, 2)
             final_passed.append(item)
 
-        clean_cols = [c for c in pd.DataFrame(final_passed).columns if not c.startswith("_")]
+        clean_cols = [c for c in pd.DataFrame(final_passed).columns if not str(c).startswith("_")] if final_passed else []
         passed_df = pd.DataFrame(final_passed)[clean_cols] if final_passed else pd.DataFrame()
-        failed_clean_cols = [c for c in failed_df.columns if not c.startswith("_")]
+        failed_clean_cols = [c for c in failed_df.columns if not str(c).startswith("_")] if not failed_df.empty else []
         failed_df = failed_df[failed_clean_cols] if not failed_df.empty else pd.DataFrame()
         return passed_df, failed_df
 
@@ -739,21 +735,21 @@ class QuantScreenerEngine:
         top10_short = df_short.head(10).reset_index(drop=True)
         short_results = []
         for idx, row in top10_short.iterrows():
-            raw_p = row["raw_price"] if row["raw_price"] > 0 else 100.0
-            curr_sym = row["最新現價"][:1] if len(str(row["最新現價"])) > 0 else "$"
+            raw_p = float(row["raw_price"]) if "raw_price" in row and pd.notna(row["raw_price"]) and float(row["raw_price"]) > 0 else 100.0
+            curr_sym = self.get_currency_symbol(row.get("貨幣", "USD"))
 
             buy_price = round(raw_p * 0.985, 2)
             take_profit = round(raw_p * 1.06, 2)
-            stop_loss = row["ATR 停損位"]
+            stop_loss = row.get("ATR 停損位", "N/A")
             alloc_pct = f"{round(max(2.0, 12.0 - idx * 0.8), 1)}%"
-            alloc_amt = round(capital * (float(alloc_pct.replace("%", "")) / 100.0), 2)
-            ai_reason = row.get("消息面與基本面解讀", f"動能強勢(IC:{row['量化預測 IC']})，技術面多頭排列。")
+            alloc_amt = round(float(capital) * (float(alloc_pct.replace("%", "")) / 100.0), 2)
+            ai_reason = row.get("消息面與基本面解讀", f"動能強勢(IC:{row.get('量化預測 IC', 0.0)})，技術面多頭排列。")
 
             short_results.append({
                 "排名": f"#{idx+1}",
-                "股票名稱": row["股票名稱"],
-                "股票代碼": row["股票代碼"],
-                "最新現價": row["最新現價"],
+                "股票名稱": row.get("股票名稱", "N/A"),
+                "股票代碼": row.get("股票代碼", "N/A"),
+                "最新現價": row.get("最新現價", "N/A"),
                 "建議買入價": f"{curr_sym}{buy_price:,.2f}",
                 "短線停利價": f"{curr_sym}{take_profit:,.2f}",
                 "ATR 停損價": stop_loss,
@@ -766,23 +762,23 @@ class QuantScreenerEngine:
         top10_long = df_long.head(10).reset_index(drop=True)
         long_results = []
         for idx, row in top10_long.iterrows():
-            raw_p = row["raw_price"] if row["raw_price"] > 0 else 100.0
-            curr_sym = row["最新現價"][:1] if len(str(row["最新現價"])) > 0 else "$"
+            raw_p = float(row["raw_price"]) if "raw_price" in row and pd.notna(row["raw_price"]) and float(row["raw_price"]) > 0 else 100.0
+            curr_sym = self.get_currency_symbol(row.get("貨幣", "USD"))
 
             accum_price = round(raw_p * 0.95, 2)
             target_price = round(raw_p * 1.25, 2)
             alloc_pct = f"{round(max(4.0, 15.0 - idx * 1.0), 1)}%"
-            alloc_amt = round(capital * (float(alloc_pct.replace("%", "")) / 100.0), 2)
+            alloc_amt = round(float(capital) * (float(alloc_pct.replace("%", "")) / 100.0), 2)
             ai_reason = row.get("消息面與基本面解讀", "技術面穩健，中長線佈局。")
 
             long_results.append({
                 "排名": f"#{idx+1}",
-                "股票名稱": row["股票名稱"],
-                "股票代碼": row["股票代碼"],
-                "最新現價": row["最新現價"],
+                "股票名稱": row.get("股票名稱", "N/A"),
+                "股票代碼": row.get("股票代碼", "N/A"),
+                "最新現價": row.get("最新現價", "N/A"),
                 "逢低佈局價": f"{curr_sym}{accum_price:,.2f}",
                 "中長線目標價": f"{curr_sym}{target_price:,.2f}",
-                "技術面數據": row["技術面數據"],
+                "技術面數據": row.get("技術面數據", "N/A"),
                 "建議倉位": alloc_pct,
                 "配置金額 (€)": alloc_amt,
                 "一句話推薦原因": ai_reason
