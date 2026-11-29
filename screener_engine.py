@@ -494,126 +494,134 @@ class QuantScreenerEngine:
             return sorted_records[-2]["score"]
         return sorted_records[0]["score"]
 
-    def _process_single_stock(self, stock, macro_multiplier, bench_rets=None):
-        symbol = self.get_ticker_symbol(stock)
-        if not symbol:
-            return {
-                "股票名稱": stock, "股票代碼": "N/A", "最新現價": "N/A", "raw_price": -1.0,
-                "貨幣": "USD", "綜合評分": 0.0, "上一版純量化分": 0.0, "分數變化 (Δ)": "+0.0",
-                "評估結果": "不合格", "投資建議": "暫時剔除 (Exclude)",
-                "不合格原因": "非純股票資產或無法解析有效代碼", "量化預測 IC": 0.0, "Sharpe Ratio": 0.0,
-                "Sortino Ratio": 1.0, "最大回撤 (MDD)": "0.0%", "貝塔係數 (Beta)": 1.0, "卡爾瑪比率": 1.0,
-                "熱點指數": 50.0, "ATR比例": 0.03, "技術面數據": "N/A", "消息面分數": "N/A",
-                "技術面分析 (威科夫/ATR)": "N/A", "消息面與基本面解讀": "無法取得有效市場數據",
-                "建議倉位比例": "0%", "建議配置金額 (€)": 0.0, "ATR 停損位": "N/A", "狀態": "不合格"
-            }
-
-        df = self._fetch_chart_data(symbol, range_str="1y")
-        currency = "USD"
-        if ".DE" in symbol or ".PA" in symbol or ".MI" in symbol or ".F" in symbol:
-            currency = "EUR"
-        elif ".HK" in symbol:
-            currency = "HKD"
-        elif ".T" in symbol:
-            currency = "JPY"
-        elif ".KS" in symbol:
-            currency = "KRW"
-        elif ".SS" in symbol or ".SZ" in symbol:
-            currency = "CNY"
-        curr_symbol = self.get_currency_symbol(currency)
-
-        if df.empty or len(df) < 20 or "Close" not in df.columns or df["Close"].isnull().all():
-            return {
-                "股票名稱": stock, "股票代碼": symbol, "最新現價": "N/A", "raw_price": -1.0,
-                "貨幣": currency, "綜合評分": 0.0, "上一版純量化分": 0.0, "分數變化 (Δ)": "+0.0",
-                "評估結果": "不合格", "投資建議": "暫時剔除 (Exclude)",
-                "不合格原因": f"雙軌備援後仍無法取得足夠歷史行情 ({symbol})", "量化預測 IC": 0.0, "Sharpe Ratio": 0.0,
-                "Sortino Ratio": 1.0, "最大回撤 (MDD)": "0.0%", "貝塔係數 (Beta)": 1.0, "卡爾瑪比率": 1.0,
-                "熱點指數": 50.0, "ATR比例": 0.03, "技術面數據": "N/A", "消息面分數": "N/A",
-                "技術面分析 (威科夫/ATR)": "N/A", "消息面與基本面解讀": "歷史行情取得受限",
-                "建議倉位比例": "0%", "建議配置金額 (€)": 0.0, "ATR 停損位": "N/A", "狀態": "不合格 (資料源受限)"
-            }
-
-        closes = df["Close"].dropna()
-        price = float(closes.iloc[-1])
-        if pd.isna(price) or price <= 0:
-            return {
-                "股票名稱": stock, "股票代碼": symbol, "最新現價": "N/A", "raw_price": -1.0,
-                "貨幣": currency, "綜合評分": 0.0, "上一版純量化分": 0.0, "分數變化 (Δ)": "+0.0",
-                "評估結果": "不合格", "投資建議": "暫時迴避 (Avoid)",
-                "不合格原因": "股價資料無效或為零", "量化預測 IC": 0.0, "Sharpe Ratio": 0.0,
-                "Sortino Ratio": 1.0, "最大回撤 (MDD)": "0.0%", "貝塔係數 (Beta)": 1.0, "卡爾瑪比率": 1.0,
-                "熱點指數": 50.0, "ATR比例": 0.03, "技術面數據": "N/A", "消息面分數": "N/A",
-                "技術面分析 (威科夫/ATR)": "N/A", "消息面與基本面解讀": "價格數據異常",
-                "建議倉位比例": "0%", "建議配置金額 (€)": 0.0, "ATR 停損位": "N/A", "狀態": "不合格 (數據異常)"
-            }
-
-        wyckoff_str, atr, rsi_val, sma20, sma50 = self._calculate_technical_indicators(df)
-        sortino_val, mdd_val, beta_val, calmar_val = self._calculate_advanced_risk_metrics(df, bench_rets=bench_rets)
-
-        yf_ticker_obj = yf.Ticker(symbol, session=self.session)
-        f_raw, z_raw = self._calculate_real_fundamental_scores(yf_ticker_obj, price)
-
-        vols = df["Volume"].dropna() if "Volume" in df.columns else pd.Series(dtype=float)
-        avg_vol_20 = float(vols.tail(20).mean()) if len(vols) >= 1 else 50000.0
-        avg_vol_60 = float(vols.tail(60).mean()) if len(vols) >= 20 else avg_vol_20
-        vol_ratio = float(np.clip(avg_vol_20 / avg_vol_60, 0.3, 3.0)) if avg_vol_60 > 0 else 1.0
-
-        daily_rets = closes.pct_change().dropna()
-        ret_std = float(daily_rets.std()) if not daily_rets.empty else 0.02
-        if pd.isna(ret_std) or ret_std <= 1e-8:
-            ret_std = 0.02
-
-        risk_free_rate = 0.0425
-        annualized_sharpe = float((daily_rets.mean() * 252 - risk_free_rate) / (ret_std * np.sqrt(252))) if not daily_rets.empty else 1.0
-        sharpe = round(max(-2.0, min(5.0, annualized_sharpe)), 2)
-
-        if len(closes) >= 230:
-            mom_12_1 = float(closes.iloc[-21] / closes.iloc[-230] - 1.0)
-        elif len(closes) >= 65:
-            mom_12_1 = float(closes.iloc[-21] / closes.iloc[0] - 1.0)
-        else:
-            mom_12_1 = float(closes.iloc[-1] / closes.iloc[0] - 1.0)
-
-        mom_1m = float(closes.iloc[-1] / closes.iloc[-min(21, len(closes))] - 1.0)
-        mom_3m = float(closes.iloc[-1] / closes.iloc[-min(63, len(closes))] - 1.0)
-        atr_pct = atr / price if price > 0 else 0.03
-        hotness_score, hotspot_adj = self._compute_hotspot_and_adj(mom_1m, mom_3m, mom_12_1, atr_pct, vol_ratio)
-
-        ic_score = round(min(0.35, max(-0.15, mom_12_1 * 0.40 + 0.03)) * macro_multiplier, 3)
-        news_score_val = round(min(10.0, max(1.0, f_raw * 1.0)), 1)
-        ai_screening_summary = (
-            f"多因子審判 (Sortino:{sortino_val:.2f}, Beta:{beta_val:.2f}, F:{f_raw}, 熱點:{hotness_score:.0f})"
-        )
-        technical_data_str = f"RSI:{rsi_val:.1f} | 結構:{wyckoff_str.split()[0]}"
-        news_score_str = f"{news_score_val:.1f} / 10"
-
-        reasons = []
-        if avg_vol_20 < 5000:
-            reasons.append(f"近20日均量過低 ({int(avg_vol_20):,} < 5,000)")
-        if price < 0.1:
-            reasons.append(f"股價過低 ({curr_symbol}{price:.2f})")
-
-        status_str = "不合格 (流動性不足)" if reasons else "通過 (可交易)"
-        eval_result, investment_rec = "不合格", "暫時迴避 (Avoid)"
-        if not reasons:
-            eval_result, investment_rec = "中立 (震盪築底)", "區間操作 (Range Trade)"
-
+    def _fallback_stock_record(self, stock, symbol="N/A", currency="USD", reason="處理過程發生非預期例外"):
         return {
-            "股票名稱": stock, "股票代碼": symbol, "最新現價": f"{curr_symbol}{price:,.2f}", "raw_price": price,
-            "貨幣": currency, "綜合評分": 50.0, "上一版純量化分": 50.0, "分數變化 (Δ)": "+0.0",
-            "評估結果": eval_result, "投資建議": investment_rec,
-            "不合格原因": "；".join(reasons) if reasons else "無 (完全符合量化與流動性標準)",
-            "量化預測 IC": ic_score, "Sharpe Ratio": sharpe,
-            "Sortino Ratio": sortino_val, "最大回撤 (MDD)": mdd_val, "貝塔係數 (Beta)": beta_val, "卡爾瑪比率": calmar_val,
-            "熱點指數": hotness_score, "ATR比例": round(atr_pct, 4),
-            "_raw_mom": mom_12_1, "_f_raw": float(f_raw), "_z_raw": float(z_raw), "_hotspot_adj": hotspot_adj,
-            "技術面數據": technical_data_str, "消息面分數": news_score_str,
-            "技術面分析 (威科夫/ATR)": wyckoff_str, "消息面與基本面解讀": ai_screening_summary,
-            "建議倉位比例": "0%", "建議配置金額 (€)": 0.0,
-            "ATR 停損位": f"{curr_symbol}{max(0, price - 2 * atr):,.2f}",
-            "狀態": status_str
+            "股票名稱": stock, "股票代碼": symbol, "最新現價": "N/A", "raw_price": -1.0,
+            "貨幣": currency, "綜合評分": 0.0, "上一版純量化分": 0.0, "分數變化 (Δ)": "+0.0",
+            "評估結果": "不合格", "投資建議": "暫時剔除 (Exclude)",
+            "不合格原因": reason, "量化預測 IC": 0.0, "Sharpe Ratio": 0.0,
+            "Sortino Ratio": 1.0, "最大回撤 (MDD)": "0.0%", "貝塔係數 (Beta)": 1.0, "卡爾瑪比率": 1.0,
+            "熱點指數": 50.0, "ATR比例": 0.03,
+            "_raw_mom": 0.0, "_f_raw": 5.0, "_z_raw": 2.5, "_hotspot_adj": 0.0,
+            "技術面數據": "N/A", "消息面分數": "N/A",
+            "技術面分析 (威科夫/ATR)": "N/A", "消息面與基本面解讀": reason,
+            "建議倉位比例": "0%", "建議配置金額 (€)": 0.0, "ATR 停損位": "N/A", "狀態": "不合格 (例外攔截)"
         }
+
+    def _process_single_stock(self, stock, macro_multiplier, bench_rets=None):
+        symbol = "N/A"
+        currency = "USD"
+        try:
+            symbol = self.get_ticker_symbol(stock)
+            if not symbol:
+                return self._fallback_stock_record(
+                    stock, symbol="N/A", currency="USD", reason="非純股票資產或無法解析有效代碼"
+                )
+
+            if ".DE" in symbol or ".PA" in symbol or ".MI" in symbol or ".F" in symbol:
+                currency = "EUR"
+            elif ".HK" in symbol:
+                currency = "HKD"
+            elif ".T" in symbol:
+                currency = "JPY"
+            elif ".KS" in symbol:
+                currency = "KRW"
+            elif ".SS" in symbol or ".SZ" in symbol:
+                currency = "CNY"
+            curr_symbol = self.get_currency_symbol(currency)
+
+            df = self._fetch_chart_data(symbol, range_str="1y")
+
+            if df.empty or len(df) < 20 or "Close" not in df.columns or df["Close"].isnull().all():
+                rec = self._fallback_stock_record(
+                    stock, symbol=symbol, currency=currency,
+                    reason=f"雙軌備援後仍無法取得足夠歷史行情 ({symbol})"
+                )
+                rec["狀態"] = "不合格 (資料源受限)"
+                rec["消息面與基本面解讀"] = "歷史行情取得受限"
+                return rec
+
+            closes = df["Close"].dropna()
+            price = float(closes.iloc[-1])
+            if pd.isna(price) or price <= 0:
+                rec = self._fallback_stock_record(
+                    stock, symbol=symbol, currency=currency, reason="股價資料無效或為零"
+                )
+                rec["投資建議"] = "暫時迴避 (Avoid)"
+                rec["狀態"] = "不合格 (數據異常)"
+                rec["消息面與基本面解讀"] = "價格數據異常"
+                return rec
+
+            wyckoff_str, atr, rsi_val, sma20, sma50 = self._calculate_technical_indicators(df)
+            sortino_val, mdd_val, beta_val, calmar_val = self._calculate_advanced_risk_metrics(df, bench_rets=bench_rets)
+
+            yf_ticker_obj = yf.Ticker(symbol, session=self.session)
+            f_raw, z_raw = self._calculate_real_fundamental_scores(yf_ticker_obj, price)
+
+            vols = df["Volume"].dropna() if "Volume" in df.columns else pd.Series(dtype=float)
+            avg_vol_20 = float(vols.tail(20).mean()) if len(vols) >= 1 else 50000.0
+            avg_vol_60 = float(vols.tail(60).mean()) if len(vols) >= 20 else avg_vol_20
+            vol_ratio = float(np.clip(avg_vol_20 / avg_vol_60, 0.3, 3.0)) if avg_vol_60 > 0 else 1.0
+
+            daily_rets = closes.pct_change().dropna()
+            ret_std = float(daily_rets.std()) if not daily_rets.empty else 0.02
+            if pd.isna(ret_std) or ret_std <= 1e-8:
+                ret_std = 0.02
+
+            risk_free_rate = 0.0425
+            annualized_sharpe = float((daily_rets.mean() * 252 - risk_free_rate) / (ret_std * np.sqrt(252))) if not daily_rets.empty else 1.0
+            sharpe = round(max(-2.0, min(5.0, annualized_sharpe)), 2)
+
+            if len(closes) >= 230:
+                mom_12_1 = float(closes.iloc[-21] / closes.iloc[-230] - 1.0)
+            elif len(closes) >= 65:
+                mom_12_1 = float(closes.iloc[-21] / closes.iloc[0] - 1.0)
+            else:
+                mom_12_1 = float(closes.iloc[-1] / closes.iloc[0] - 1.0)
+
+            mom_1m = float(closes.iloc[-1] / closes.iloc[-min(21, len(closes))] - 1.0)
+            mom_3m = float(closes.iloc[-1] / closes.iloc[-min(63, len(closes))] - 1.0)
+            atr_pct = atr / price if price > 0 else 0.03
+            hotness_score, hotspot_adj = self._compute_hotspot_and_adj(mom_1m, mom_3m, mom_12_1, atr_pct, vol_ratio)
+
+            ic_score = round(min(0.35, max(-0.15, mom_12_1 * 0.40 + 0.03)) * macro_multiplier, 3)
+            news_score_val = round(min(10.0, max(1.0, f_raw * 1.0)), 1)
+            ai_screening_summary = (
+                f"多因子審判 (Sortino:{sortino_val:.2f}, Beta:{beta_val:.2f}, F:{f_raw}, 熱點:{hotness_score:.0f})"
+            )
+            technical_data_str = f"RSI:{rsi_val:.1f} | 結構:{wyckoff_str.split()[0]}"
+            news_score_str = f"{news_score_val:.1f} / 10"
+
+            reasons = []
+            if avg_vol_20 < 5000:
+                reasons.append(f"近20日均量過低 ({int(avg_vol_20):,} < 5,000)")
+            if price < 0.1:
+                reasons.append(f"股價過低 ({curr_symbol}{price:.2f})")
+
+            status_str = "不合格 (流動性不足)" if reasons else "通過 (可交易)"
+            eval_result, investment_rec = "不合格", "暫時迴避 (Avoid)"
+            if not reasons:
+                eval_result, investment_rec = "中立 (震盪築底)", "區間操作 (Range Trade)"
+
+            return {
+                "股票名稱": stock, "股票代碼": symbol, "最新現價": f"{curr_symbol}{price:,.2f}", "raw_price": price,
+                "貨幣": currency, "綜合評分": 50.0, "上一版純量化分": 50.0, "分數變化 (Δ)": "+0.0",
+                "評估結果": eval_result, "投資建議": investment_rec,
+                "不合格原因": "；".join(reasons) if reasons else "無 (完全符合量化與流動性標準)",
+                "量化預測 IC": ic_score, "Sharpe Ratio": sharpe,
+                "Sortino Ratio": sortino_val, "最大回撤 (MDD)": mdd_val, "貝塔係數 (Beta)": beta_val, "卡爾瑪比率": calmar_val,
+                "熱點指數": hotness_score, "ATR比例": round(atr_pct, 4),
+                "_raw_mom": mom_12_1, "_f_raw": float(f_raw), "_z_raw": float(z_raw), "_hotspot_adj": hotspot_adj,
+                "技術面數據": technical_data_str, "消息面分數": news_score_str,
+                "技術面分析 (威科夫/ATR)": wyckoff_str, "消息面與基本面解讀": ai_screening_summary,
+                "建議倉位比例": "0%", "建議配置金額 (€)": 0.0,
+                "ATR 停損位": f"{curr_symbol}{max(0, price - 2 * atr):,.2f}",
+                "狀態": status_str
+            }
+        except Exception as e:
+            return self._fallback_stock_record(
+                stock, symbol=symbol, currency=currency, reason=f"處理例外: {type(e).__name__}: {e}"
+            )
 
     def run_screening_with_unqualified(self, selected_stocks, capital=100000, credit_impulse_status="Expansion", m2_gap=1.8, method="Black-Litterman"):
         macro_multiplier = 1.2 if "Expansion" in credit_impulse_status else (1.0 if "Neutral" in credit_impulse_status else 0.8)
@@ -635,12 +643,15 @@ class QuantScreenerEngine:
                 for stock in selected_stocks
             }
             for future in as_completed(future_to_stock):
+                stock_name = future_to_stock[future]
                 try:
                     res = future.result()
                     if res:
                         results.append(res)
-                except Exception:
-                    pass
+                    else:
+                        results.append(self._fallback_stock_record(stock_name, reason="背景執行緒回傳空結果"))
+                except Exception as e:
+                    results.append(self._fallback_stock_record(stock_name, reason=f"執行緒例外: {e}"))
 
         df_result = pd.DataFrame(results)
         if df_result.empty:
