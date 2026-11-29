@@ -319,6 +319,7 @@ if run_btn:
             st.session_state['df_unqualified'] = df_unqualified
             st.session_state['credit_impulse'] = credit_impulse
             st.session_state['m2_gap'] = m2_gap
+            st.session_state.pop('ai_macro_report', None)
             
             progress_bar.progress(100)
             status_text.text("✨ 華爾街級總評分審判與核心投資組合 (Portfolio Top) 構築完成！")
@@ -353,7 +354,6 @@ if 'df_res' in st.session_state and ('df_unqualified' in st.session_state):
             st.warning("⚠️ 目前無符合總評分標準之合格標的。")
         else:
             excel_view_df = df_res.drop(columns=['raw_price', '貨幣', '建議倉位比例', '建議配置金額 (€)', '不合格原因'], errors='ignore')
-            # 將欄位顯示正名為直觀的「歷史存檔總評分」
             if '上一版純量化分' in excel_view_df.columns:
                 excel_view_df = excel_view_df.rename(columns={'上一版純量化分': '歷史存檔總評分'})
             st.dataframe(excel_view_df, use_container_width=True, height=600)
@@ -380,8 +380,9 @@ if 'df_res' in st.session_state and ('df_unqualified' in st.session_state):
             
             col_t1, col_t2 = st.columns([3, 1])
             with col_t2:
-                total_top15_amt = top15_df['建議配置金額 (€)'].sum() if '建議配置金額 (€)' in top15_df.columns else 0.0
-                st.metric("Top 15 總配置金額", f"€ {total_top15_amt:,.2f}", f"佔總資本 {round(total_top15_amt/total_capital*100, 1)}%")
+                total_top15_amt = float(top15_df['建議配置金額 (€)'].sum()) if '建議配置金額 (€)' in top15_df.columns else 0.0
+                pct_of_cap = round(total_top15_amt / total_capital * 100, 1) if total_capital > 0 else 0.0
+                st.metric("Top 15 總配置金額", f"€ {total_top15_amt:,.2f}", f"佔總資本 {pct_of_cap}%")
                 
             st.dataframe(top15_display, use_container_width=True, height=550)
             
@@ -463,7 +464,8 @@ if 'df_res' in st.session_state and ('df_unqualified' in st.session_state):
         else:
             @st.cache_data(ttl=3600)
             def cached_ai_analysis(stock_name, symbol, tech_str, fundamental_str):
-                news_list = fetch_stock_rss_news(stock_name if stock_name else symbol)
+                query_key = f"{symbol} {stock_name}".strip() if symbol and symbol != "N/A" else stock_name
+                news_list = fetch_stock_rss_news(query_key)
                 return engine.analyze_stock_with_ai_and_rss(
                     stock_name=stock_name,
                     symbol=symbol,
@@ -478,23 +480,30 @@ if 'df_res' in st.session_state and ('df_unqualified' in st.session_state):
                 if not sub_df.empty:
                     st.markdown(f"#### 🔥 【{rec}】TOP 5 精選標的 (共 {len(sub_df)} 檔)")
                     for idx, row in sub_df.iterrows():
-                        diff_val_str = str(row['分數變化 (Δ)'])
+                        diff_val_str = str(row.get('分數變化 (Δ)', '+0.0'))
                         is_positive = not diff_val_str.startswith("-")
                         badge_class = "buff-badge" if is_positive else "debuff-badge"
-                        delta_html = f'<span class="{badge_class}">Δ {diff_val_str}</span>'
 
-                        with st.expander(f"📌 {row['股票名稱']} ({row['股票代碼']}) — 現價: {row['最新現價']} | 總評分: {row['綜合評分']}分 ({delta_html}) | 建議: {row['投資建議']}", expanded=False):
+                        expander_title = (
+                            f"📌 {row['股票名稱']} ({row['股票代碼']}) — 現價: {row['最新現價']} | "
+                            f"總評分: {row['綜合評分']}分 (Δ {diff_val_str}) | 建議: {row['投資建議']}"
+                        )
+                        with st.expander(expander_title, expanded=False):
                             ca, cb, cc, cd = st.columns(4)
                             ca.metric("索提諾比率 (Sortino Ratio)", row.get('Sortino Ratio', 1.0))
                             cb.metric("最大回撤 (Maximum Drawdown)", row.get('最大回撤 (MDD)', '0.0%'))
                             cc.metric("市場貝塔 (Market Beta)", row.get('貝塔係數 (Beta)', 1.0))
                             cd.metric("卡爾瑪比率 (Calmar Ratio)", row.get('卡爾瑪比率', 1.0))
-                            
+
+                            st.markdown(
+                                f'**跨期分數變化**: <span class="{badge_class}">Δ {diff_val_str}</span>',
+                                unsafe_allow_html=True
+                            )
                             st.markdown(f"""
-                            * **技術面指標數據**: `{row['技術面數據']}` | **財務體質得分**: `{row['消息面分數']}`
-                            * **資訊係數預測 (IC Score)**: `{row['量化預測 IC']}` | **歷史存檔總評分**: `{row['上一版純量化分']}`
-                            * **建議資本配置比例**: `{row['建議倉位比例']}` (約合 `{row['建議配置金額 (€)']:,} €`)
-                            * **📊 威科夫微觀結構與 ATR 風控**: `{row['技術面分析 (威科夫/ATR)']}`
+- **技術面指標數據**: `{row['技術面數據']}` | **財務體質得分**: `{row['消息面分數']}`
+- **資訊係數預測 (IC Score)**: `{row['量化預測 IC']}` | **歷史存檔總評分**: `{row['上一版純量化分']}`
+- **建議資本配置比例**: `{row['建議倉位比例']}` (約合 `{row['建議配置金額 (€)']:,} €`)
+- **📊 威科夫微觀結構與 ATR 風控**: `{row['技術面分析 (威科夫/ATR)']}`
                             """)
                             
                             st.markdown("---")
@@ -519,11 +528,12 @@ if 'df_res' in st.session_state and ('df_unqualified' in st.session_state):
         st.markdown("### 🤖 Gemini AI 全局資產配置與宏觀戰情室報告")
         if st.button("✨ 啟動 Gemini AI 巨集戰情室總結診斷", type="primary"):
             with st.spinner("正在生成全局宏觀與投組配置總結報告..."):
-                ai_report = engine.analyze_with_gemini(
+                st.session_state['ai_macro_report'] = engine.analyze_with_gemini(
                     df_res, 
                     st.session_state['credit_impulse'],
                     st.session_state['m2_gap']
                 )
-                st.markdown(ai_report)
+        if 'ai_macro_report' in st.session_state and st.session_state['ai_macro_report']:
+            st.markdown(st.session_state['ai_macro_report'])
 else:
     st.info("👈 請在左側側邊欄點擊「👑 執行多因子總評分審判與投組最佳化」按鈕，展開專業的機構級量化決策終端。")
